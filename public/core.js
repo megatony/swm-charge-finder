@@ -162,9 +162,22 @@ export function searchRadiusM(stations, origin, { minKw = 0, want = 40, padM = 3
   return Math.min(maxM, Math.max(minM, Math.ceil(reach + padM)));
 }
 
-/** Google Maps driving-directions URL (opens the Tesla navigation / phone maps app). */
-export function navUrl(lat, lng) {
-  return `https://www.google.com/maps/dir/?api=1&destination=${lat},${lng}&travelmode=driving`;
+/** Navigation apps the page can hand a destination to. Any car or phone, not only one brand. */
+export const NAV_APPS = ['google', 'apple', 'waze', 'osm', 'geo'];
+
+/**
+ * Driving-directions URL for the chosen app. Google Maps is the default because it works in most
+ * in-car browsers (it hands off to the car's navigation) and on every phone. `geo:` opens the
+ * system's default map app on Android (OsmAnd, Organic Maps, …).
+ */
+export function navUrl(lat, lng, app = 'google') {
+  switch (app) {
+    case 'apple': return `https://maps.apple.com/?daddr=${lat},${lng}&dirflg=d`;
+    case 'waze': return `https://waze.com/ul?ll=${lat},${lng}&navigate=yes`;
+    case 'osm': return `https://www.openstreetmap.org/directions?engine=fossgis_osrm_car&route=%3B${lat}%2C${lng}`;
+    case 'geo': return `geo:${lat},${lng}?q=${lat},${lng}`;
+    default: return `https://www.google.com/maps/dir/?api=1&destination=${lat},${lng}&travelmode=driving`;
+  }
 }
 
 // The register uses German plug names; map them to short English labels for display.
@@ -184,18 +197,40 @@ export function plugLabels(plug) {
     .map((p) => (PLUG_LABELS.find(([re]) => re.test(p)) || [null, p])[1]);
 }
 
+/** Connector families a driver picks from. Type 2 sockets and tethered Type 2 cables both count as "type2". */
+export const PLUG_KINDS = ['type2', 'ccs', 'chademo'];
+const PLUG_KIND_OF = { 'Type 2': 'type2', 'Type 2 (tethered cable)': 'type2', CCS: 'ccs', CHAdeMO: 'chademo', Schuko: 'schuko' };
+
+/** Connector families of one register charge point, e.g. "DC … (CCS); DC CHAdeMO" -> ["ccs", "chademo"]. */
+export function plugKinds(plug) {
+  return [...new Set(plugLabels(plug).map((l) => PLUG_KIND_OF[l]).filter(Boolean))];
+}
+
+/** Charge points of a station that offer `plug` (all points when plug is empty / "any"). */
+export function pointsWithPlug(points, plug) {
+  if (!plug || plug === 'any') return points || [];
+  return (points || []).filter((p) => plugKinds(p.plug).includes(plug));
+}
+
 /**
  * Rank stations by distance from `origin`.
  * Live data is either:
  *   - liveLocations: OCPDB sites matched by operator and distance (see matchLiveLocation), or
  *   - statusMap: Map<normEvse, status> from a DATEX II / OCPI feed.
  * With onlyAvailable, stations that don't have a confirmed free point are skipped.
+ * With hideFull, only stations confirmed to have no free point are skipped; stations whose
+ * availability is unknown stay in the list.
+ * `plug` ("type2" | "ccs" | "chademo") keeps only stations with that connector, and `minKw`
+ * then applies to those connectors.
  */
-export function rank(stations, origin, { limit = 3, statusMap = null, liveLocations = null, minKw = 0, onlyAvailable = true, matchMeters = LIVE_MATCH_METERS } = {}) {
+export function rank(stations, origin, { limit = 3, statusMap = null, liveLocations = null, minKw = 0, onlyAvailable = true, hideFull = false, plug = null, navApp = 'google', matchMeters = LIVE_MATCH_METERS } = {}) {
   const out = [];
   const hasLive = !!(statusMap || liveLocations);
   for (const s of stations) {
-    if (s.maxKw < minKw) continue;
+    const usable = pointsWithPlug(s.points, plug);
+    if (!usable.length) continue;
+    const usableKw = plug && plug !== 'any' ? Math.max(...usable.map((p) => +p.kw || 0)) : s.maxKw;
+    if (usableKw < minKw) continue;
     let points = s.points;
     let free = 0, occupiedCount = null, unavailableCount = null, statusUpdated = null, live = false;
     if (liveLocations) {
@@ -220,12 +255,50 @@ export function rank(stations, origin, { limit = 3, statusMap = null, liveLocati
       }
     }
     if (hasLive && onlyAvailable && free === 0) continue;
+    if (hideFull && live && free === 0) continue;
     out.push({
       ...s, points, freeCount: live ? free : null, occupiedCount: live ? occupiedCount : null,
       unavailableCount: live ? unavailableCount : null, statusUpdated: live ? statusUpdated : null,
-      live, distanceKm: +haversineKm(origin, s).toFixed(2), navUrl: navUrl(s.lat, s.lng),
+      live, distanceKm: +haversineKm(origin, s).toFixed(2), navUrl: navUrl(s.lat, s.lng, navApp),
     });
   }
   out.sort((a, b) => a.distanceKm - b.distanceKm);
   return out.slice(0, limit);
+}
+
+// ---- Watches: "tell me when this station has a free point" ----------------------------------
+
+/** How long a watch lives before it is dropped on its own (a parked car rarely waits longer). */
+export const WATCH_TTL_MS = 4 * 60 * 60 * 1000;
+export const MAX_WATCHES = 5;
+
+/** Radius (metres) of the small OCPDB query used to re-check one watched station. */
+export const WATCH_RADIUS_M = LIVE_MATCH_METERS + 100;
+
+/** Live summary for one register station from a list of OCPDB locations, or null if unmatched. */
+export function liveSummaryFor(station, liveLocations, matchMeters = LIVE_MATCH_METERS) {
+  const hit = matchLiveLocation(station, liveLocations, matchMeters);
+  return hit ? summarizeLive(hit.location.points) : null;
+}
+
+/** Drops expired watches and duplicates, keeping the newest MAX_WATCHES. */
+export function pruneWatches(watches, now = Date.now()) {
+  const seen = new Set();
+  const out = [];
+  for (const w of [...(watches || [])].sort((a, b) => (b.since || 0) - (a.since || 0))) {
+    if (!w || w.id == null || seen.has(String(w.id))) continue;
+    if (!(now - (w.since || 0) < WATCH_TTL_MS)) continue;
+    seen.add(String(w.id));
+    out.push(w);
+  }
+  return out.slice(0, MAX_WATCHES);
+}
+
+/**
+ * One polling round for a watch. Returns { fire, summary }: fire is true when the station
+ * now has a free point. A watch with no live match (feed down, site unmatched) never fires.
+ */
+export function checkWatch(watch, liveLocations) {
+  const summary = liveSummaryFor(watch, liveLocations);
+  return { fire: !!(summary && summary.free > 0), summary };
 }

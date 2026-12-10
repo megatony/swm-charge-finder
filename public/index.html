@@ -4,7 +4,8 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="theme-color" content="#0b0e13">
-<meta name="description" content="Find the nearest SWM (Stadtwerke München) EV charger and navigate there with one tap. Built for the Tesla browser.">
+<meta name="description" content="Find a free SWM (Stadtwerke München) EV charger for any electric car, see it on an OpenStreetMap map, get told when a busy one frees up, and navigate there with one tap.">
+<link rel="stylesheet" href="./vendor/leaflet/leaflet.css">
 <title>SWM Charge Finder</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%2322c55e'/%3E%3Cpath d='M36 6 14 36h14l-4 22 22-30H32z' fill='%230b0e13'/%3E%3C/svg%3E">
 <style>
@@ -71,9 +72,49 @@
   .label { color:var(--muted); font-size:15px; font-weight:700; text-transform:uppercase; letter-spacing:.08em; margin:22px 2px 0; }
   .empty { text-align:center; color:var(--muted); padding:34px 24px; display:block; }
   .empty b { display:block; color:var(--fg); font-size:24px; margin-bottom:6px; }
+
+  .prefs { display:flex; gap:12px 22px; flex-wrap:wrap; align-items:center; margin-top:14px; }
+  .pref { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+  .pref-label { color:var(--muted); font-size:16px; font-weight:700; text-transform:uppercase; letter-spacing:.06em; margin-right:4px; }
+  .seg button { min-height:56px; padding:0 18px; font-size:19px; border-radius:14px; }
+  .seg button[aria-pressed="true"] { background:#0f3a22; color:var(--accent); box-shadow:inset 0 0 0 2px var(--accent); }
+  select { font:inherit; font-size:19px; font-weight:700; min-height:56px; padding:0 14px; border-radius:14px;
+    border:2px solid var(--line); background:var(--surface-2); color:var(--fg); }
+
+  #map { height:440px; border-radius:var(--radius); border:1px solid var(--line); margin:14px 0 4px; background:#1b2129; z-index:0; }
+  .map-hint { color:var(--muted); font-size:15px; margin:0 2px 6px; }
+  .leaflet-popup-content-wrapper, .leaflet-popup-tip { background:var(--surface); color:var(--fg); }
+  .leaflet-popup-content { font:16px/1.4 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif; margin:14px 16px; min-width:220px; }
+  .leaflet-popup-content .addr { font-size:19px; }
+  .leaflet-popup-content .chips { margin:6px 0 10px; }
+  .leaflet-popup-content .chip { font-size:14px; padding:3px 10px; }
+  .leaflet-popup-content .btn, .leaflet-popup-content button { min-height:48px; font-size:17px; padding:0 14px; width:100%; margin-top:6px; }
+  .leaflet-popup-content .go { background:var(--accent); color:var(--accent-ink); }
+  .leaflet-container a.leaflet-popup-close-button { color:var(--muted); }
+  .leaflet-control-attribution { font-size:12px; }
+
+  .actions { display:flex; flex-direction:column; gap:10px; grid-row:1 / span 3; grid-column:2; }
+  .actions .go { grid-row:auto; grid-column:auto; }
+  .watch { background:#10233f; color:#bfdbfe; min-height:60px; font-size:19px; }
+  .watch.on { background:#3a2410; color:#fdba74; }
+  .watches .card { grid-template-columns:1fr auto; padding:16px 20px; }
+  .watches .addr { font-size:22px; }
+  .watches .actions button { min-height:56px; font-size:18px; }
+  .hint { color:var(--muted); font-size:16px; margin:4px 2px 0; }
+
+  #toasts { position:fixed; left:50%; transform:translateX(-50%); bottom:18px; width:min(720px, calc(100% - 24px)); z-index:1000;
+    display:flex; flex-direction:column; gap:10px; }
+  .toast { background:var(--surface-2); border:1px solid var(--line); border-radius:16px; padding:14px 18px; font-size:18px;
+    display:flex; gap:12px; align-items:center; box-shadow:0 10px 30px rgba(0,0,0,.45); }
+  .toast.alert { border-color:var(--accent); box-shadow:0 0 0 2px var(--accent), 0 10px 30px rgba(0,0,0,.45); }
+  .toast span { flex:1; }
+  .toast .btn, .toast button { min-height:52px; font-size:17px; padding:0 16px; }
+  .toast .go { background:var(--accent); color:var(--accent-ink); }
   @media (max-width:700px) {
-    .card { grid-template-columns:1fr; }
+    .card, .watches .card { grid-template-columns:1fr; }
     .go, .card.top .go { grid-row:auto; grid-column:1; width:100%; min-width:0; margin-top:10px; }
+    .actions { grid-row:auto; grid-column:1; }
+    #map { height:340px; }
   }
 
   footer { color:var(--muted); font-size:14px; line-height:1.55; margin-top:36px; padding-top:18px; border-top:1px solid var(--line); }
@@ -99,7 +140,26 @@
   <div class="toolbar">
     <button id="toggleManual" aria-expanded="false">✍️ Enter location</button>
     <button id="fast" class="toggle" aria-pressed="false">🚀 Fast only (≥ 50 kW)</button>
-    <button id="freeOnly" class="toggle" aria-pressed="false">🟢 Only show free</button>
+    <button id="showFull" class="toggle" aria-pressed="false">🟠 Also show full stations</button>
+  </div>
+  <div class="prefs">
+    <div class="pref seg" role="group" aria-labelledby="plug-label">
+      <span id="plug-label" class="pref-label">Your plug</span>
+      <button type="button" data-plug="any" aria-pressed="true">Any</button>
+      <button type="button" data-plug="type2" aria-pressed="false">Type 2</button>
+      <button type="button" data-plug="ccs" aria-pressed="false">CCS</button>
+      <button type="button" data-plug="chademo" aria-pressed="false">CHAdeMO</button>
+    </div>
+    <label class="pref">
+      <span id="nav-label" class="pref-label">Open routes in</span>
+      <select id="navApp">
+        <option value="google">Google Maps</option>
+        <option value="apple">Apple Maps</option>
+        <option value="waze">Waze</option>
+        <option value="osm">OpenStreetMap</option>
+        <option value="geo">Default map app (geo:)</option>
+      </select>
+    </label>
   </div>
   <form id="manual" autocomplete="off">
     <input id="q" placeholder="Address or coordinates, e.g. 48.137, 11.575" aria-label="Address or coordinates">
@@ -108,12 +168,16 @@
 
   <div id="status" role="status" aria-live="polite"></div>
   <div id="notice"></div>
+  <div id="map" role="region" aria-label="Map of charging stations"></div>
+  <div id="mapHint" class="map-hint">Tap a dot on the map for details.</div>
+  <div id="watches" class="watches"></div>
   <div id="list"></div>
+  <div id="toasts" aria-live="assertive"></div>
 
   <footer id="footer">
     <p id="footer-stations">Station data: <a href="https://www.bundesnetzagentur.de/ladesaeulenkarte" target="_blank" rel="noopener">Ladesäulenregister</a> © Bundesnetzagentur.de (as of 1 Sep 2026), licensed under <a href="https://creativecommons.org/licenses/by/4.0/" target="_blank" rel="noopener">CC BY 4.0</a>. Modified: filtered to SWM-operated sites, misplaced coordinates cleaned.</p>
-    <p id="footer-address">Address search: <a href="https://nominatim.openstreetmap.org/" target="_blank" rel="noopener">Nominatim</a>, © <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap contributors</a>. Routes open in Google Maps. Distances are straight-line.</p>
-    <p id="footer-live">Live availability: <a href="https://www.mobidata-bw.de/" target="_blank" rel="noopener">MobiData BW</a> / <a href="https://e-clearing.net/" target="_blank" rel="noopener">e-clearing.net</a> (Open ChargePoint DataBase). Available counts as free, charging or blocked as occupied, out of order or unknown as unavailable. Independent project, not affiliated with SWM or Tesla. <a href="https://github.com/megatony/swm-charge-finder" target="_blank" rel="noopener">Source on GitHub</a>.</p>
+    <p id="footer-address">Address search: <a href="https://nominatim.openstreetmap.org/" target="_blank" rel="noopener">Nominatim</a>, © <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap contributors</a>. Map tiles © OpenStreetMap, rendered with Leaflet. Routes open in the navigation app you choose. Distances are straight-line.</p>
+    <p id="footer-live">Live availability: <a href="https://www.mobidata-bw.de/" target="_blank" rel="noopener">MobiData BW</a> / <a href="https://e-clearing.net/" target="_blank" rel="noopener">e-clearing.net</a> (Open ChargePoint DataBase). Available counts as free, charging or blocked as occupied, out of order or unknown as unavailable. Alerts are checked by this page about once a minute while it is open. Independent project, not affiliated with SWM. <a href="https://github.com/megatony/swm-charge-finder" target="_blank" rel="noopener">Source on GitHub</a>.</p>
   </footer>
 </main>
 
@@ -125,14 +189,22 @@ try {
   document.documentElement.lang = earlyLang;
 } catch (e) {}
 </script>
+<script src="./vendor/leaflet/leaflet.js"></script>
 <script type="module">
-import { rank, plugLabels, fetchOcpdbLocations, searchRadiusM } from './core.js';
+import {
+  rank, plugLabels, fetchOcpdbLocations, searchRadiusM, navUrl, NAV_APPS, PLUG_KINDS,
+  pruneWatches, checkWatch, WATCH_RADIUS_M, MAX_WATCHES,
+} from './core.js';
 import { LANG_STORAGE_KEY, initialLang, translate, formatNumber, formatDateTime } from './i18n.js';
 
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
-const LIMIT = 3;
+const LIMIT = 3;              // cards in the list
+const MAP_LIMIT = 40;         // stations drawn on the map after a search
 const LIVE_TTL_MS = 60_000;
+const WATCH_POLL_MS = 60_000;
+const MUNICH = [48.137, 11.575];
+const STORE = { plug: 'swm-plug', nav: 'swm-nav', watches: 'swm-watches' };
 const PLUG_KEYS = {
   'Type 2': 'plugType2',
   'Type 2 (tethered cable)': 'plugType2Cable',
@@ -140,18 +212,26 @@ const PLUG_KEYS = {
   CHAdeMO: 'plugChademo',
   Schuko: 'plugSchuko',
 };
+const NAV_KEYS = { google: 'navGoogle', apple: 'navApple', waze: 'navWaze', osm: 'navOsm', geo: 'navGeo' };
 const NOTICE_ICON = {
   loadFailed: '❌', noGeo: '📍', geoDenied: '📍', geoTimeout: '📍', geoFailed: '📍',
   addressNotFound: '🔎', addressFailed: '🔎', liveDown: '⚠️',
 };
+const COLORS = { free: '#22c55e', full: '#f59e0b', unknown: '#9aa4b2', user: '#3b82f6' };
+
 let lang = 'en';
-let minKw = 0, onlyFree = false, stationsCache = null, last = null, lastData = null, runId = 0;
+let minKw = 0, showFull = false, plug = 'any', navApp = 'google';
+let stationsCache = null, stationById = null, last = null, lastData = null, runId = 0;
 let noticeState = null, statusState = null;
+let watches = [], watchTimer = null, watchBusy = false;
+const watchState = new Map(); // id -> { summary, checkedAt, failed }
 const liveCache = new Map();
 
-function readStoredLang() {
-  try { return localStorage.getItem(LANG_STORAGE_KEY); } catch { return null; }
-}
+const store = {
+  get(key) { try { return localStorage.getItem(key); } catch { return null; } },
+  set(key, value) { try { localStorage.setItem(key, value); } catch {} },
+};
+
 function t(key, vars) { return translate(lang, key, vars); }
 function num(value, options) { return formatNumber(lang, value, options); }
 function plugName(label) {
@@ -164,6 +244,7 @@ async function getStations() {
     const r = await fetch('./stations.json');
     if (!r.ok) throw new Error(`station data HTTP ${r.status}`);
     stationsCache = (await r.json()).stations;
+    stationById = new Map(stationsCache.map((s) => [String(s.id), s]));
   }
   return stationsCache;
 }
@@ -180,7 +261,7 @@ async function loadLive(lat, lng, radiusM) {
 }
 
 function relativeWhen(iso) {
-  const ms = Date.parse(iso);
+  const ms = typeof iso === 'number' ? iso : Date.parse(iso);
   if (!Number.isFinite(ms)) return '';
   const minutes = Math.round((Date.now() - ms) / 60000);
   if (minutes < 1) return t('justNow');
@@ -189,18 +270,12 @@ function relativeWhen(iso) {
   if (hours < 36) return t('hoursAgo', { n: num(hours) });
   return formatDateTime(lang, new Date(ms));
 }
-
 function formatUpdated(iso) {
   const when = relativeWhen(iso);
   return when ? t('statusChanged', { when }) : '';
 }
-
-function formatCoord(n) {
-  return num(n, { minimumFractionDigits: 4, maximumFractionDigits: 4 });
-}
-function whereText(lat, lng) {
-  return `${formatCoord(lat)} · ${formatCoord(lng)}`;
-}
+function formatCoord(n) { return num(n, { minimumFractionDigits: 4, maximumFractionDigits: 4 }); }
+function whereText(lat, lng) { return `${formatCoord(lat)} · ${formatCoord(lng)}`; }
 function formatDistance(km) {
   if (km < 1) return t('meters', { n: num(Math.round(km * 1000)) });
   return t('kilometers', { n: num(km, { minimumFractionDigits: 1, maximumFractionDigits: 1 }) });
@@ -209,15 +284,15 @@ function formatKw(kw) {
   const n = +kw;
   return Number.isFinite(n) ? num(n, { maximumFractionDigits: 1 }) : String(kw);
 }
-
 function newestStatus(results) {
   let best = null;
   for (const s of results) if (s.statusUpdated && (!best || s.statusUpdated > best)) best = s.statusUpdated;
   return best;
 }
 
-function notice(kind, html) { $('notice').innerHTML = html ? `<div class="notice ${kind}">${html}</div>` : ''; }
+// ---- notices, status line, footer ----------------------------------------------------------
 
+function notice(kind, html) { $('notice').innerHTML = html ? `<div class="notice ${kind}">${html}</div>` : ''; }
 function paintNotice() {
   if (!noticeState) { notice(); return; }
   const { kind, key, vars } = noticeState;
@@ -235,16 +310,25 @@ function paintStatus() {
   }
   $('status').textContent = t(statusState.key, statusState.vars);
 }
-function setStatus(state) {
-  statusState = state;
-  paintStatus();
-}
+function setStatus(state) { statusState = state; paintStatus(); }
 
 function paintFooter() {
   const a = (href, text) => `<a href="${href}" target="_blank" rel="noopener">${esc(text)}</a>`;
   $('footer-stations').innerHTML = `${esc(t('footerStationsLead'))} ${a('https://www.bundesnetzagentur.de/ladesaeulenkarte', 'Ladesäulenregister')} ${esc(t('footerStationsMid'))} ${a('https://creativecommons.org/licenses/by/4.0/', 'CC BY 4.0')}${esc(t('footerStationsEnd'))}`;
   $('footer-address').innerHTML = `${esc(t('footerAddressLead'))} ${a('https://nominatim.openstreetmap.org/', 'Nominatim')}${esc(t('footerAddressMid'))} ${a('https://www.openstreetmap.org/copyright', t('osmContributors'))}${esc(t('footerAddressEnd'))}`;
   $('footer-live').innerHTML = `${esc(t('footerLiveLead'))} ${a('https://www.mobidata-bw.de/', 'MobiData BW')} / ${a('https://e-clearing.net/', 'e-clearing.net')} ${esc(t('footerLiveRest'))} ${a('https://github.com/megatony/swm-charge-finder', t('footerSource'))}.`;
+}
+
+function paintPrefs() {
+  document.querySelectorAll('[data-plug]').forEach((b) => {
+    const kind = b.dataset.plug;
+    b.textContent = kind === 'any' ? t('plugAny') : kind === 'type2' ? t('plugType2') : kind === 'ccs' ? t('plugCcs') : t('plugChademo');
+    b.setAttribute('aria-pressed', String(kind === plug));
+  });
+  $('plug-label').textContent = t('plugLabel');
+  $('nav-label').textContent = t('navAppLabel');
+  for (const opt of $('navApp').options) opt.textContent = t(NAV_KEYS[opt.value]);
+  $('navApp').value = navApp;
 }
 
 function applyChrome() {
@@ -257,24 +341,31 @@ function applyChrome() {
   $('find').textContent = t('find');
   $('toggleManual').textContent = t('enterLocation');
   $('fast').textContent = t('fastOnly');
-  $('freeOnly').textContent = t('onlyFree');
+  $('showFull').textContent = t('showFull');
   $('q').placeholder = t('addressPlaceholder');
   $('q').setAttribute('aria-label', t('addressLabel'));
   $('go').textContent = t('search');
   $('lang-group').setAttribute('aria-label', t('language'));
   $('lang-en').setAttribute('aria-pressed', String(lang === 'en'));
   $('lang-tr').setAttribute('aria-pressed', String(lang === 'tr'));
+  $('map').setAttribute('aria-label', t('mapLabel'));
+  paintPrefs();
   paintFooter();
   paintNotice();
   paintStatus();
+  paintMapHint();
+  renderWatches();
   if (lastData) render(lastData);
+  else drawOverview();
 }
 
 function chooseLang(next) {
   lang = next === 'tr' ? 'tr' : 'en';
-  try { localStorage.setItem(LANG_STORAGE_KEY, lang); } catch {}
+  store.set(LANG_STORAGE_KEY, lang);
   applyChrome();
 }
+
+// ---- cards -----------------------------------------------------------------------------------
 
 function connectorChips(points) {
   const groups = new Map(); // "CCS|150" -> count
@@ -287,17 +378,30 @@ function connectorChips(points) {
       return `<span class="chip${+kw >= 50 ? ' fast' : ''}">${esc(text)}</span>`; }).join('');
 }
 
+function summaryChips(sum, updated) {
+  const bits = [t('countFree', { n: num(sum.free) })];
+  if (sum.occupied) bits.push(t('countOccupied', { n: num(sum.occupied) }));
+  if (sum.unavailable) bits.push(t('countUnavailable', { n: num(sum.unavailable) }));
+  const tone = sum.free > 0 ? 'free' : (sum.occupied ? 'busy' : 'unknown');
+  const badge = sum.free > 0 ? `<span class="chip now">${esc(t('freeNow'))}</span>` : '';
+  const when = updated ? `<span class="chip age" title="${esc(updated)}">${esc(formatUpdated(updated))}</span>` : '';
+  return `${badge}<span class="chip ${tone}">${bits.join(' · ')}</span>${when}`;
+}
+
 function availabilityChips(s, feedLoaded) {
   if (!feedLoaded) return '';
   if (!s.live) return `<span class="chip unknown">${esc(t('availabilityUnknown'))}</span>`;
-  const bits = [t('countFree', { n: num(s.freeCount) })];
-  if (s.occupiedCount) bits.push(t('countOccupied', { n: num(s.occupiedCount) }));
-  if (s.unavailableCount) bits.push(t('countUnavailable', { n: num(s.unavailableCount) }));
-  const tone = s.freeCount > 0 ? 'free' : (s.occupiedCount ? 'busy' : 'unknown');
-  const badge = s.freeCount > 0 ? `<span class="chip now">${esc(t('freeNow'))}</span>` : '';
-  const when = s.statusUpdated
-    ? `<span class="chip age" title="${esc(s.statusUpdated)}">${esc(formatUpdated(s.statusUpdated))}</span>` : '';
-  return `${badge}<span class="chip ${tone}">${bits.join(' · ')}</span>${when}`;
+  return summaryChips({ free: s.freeCount, occupied: s.occupiedCount, unavailable: s.unavailableCount }, s.statusUpdated);
+}
+
+const isWatched = (id) => watches.some((w) => String(w.id) === String(id));
+
+/** A station with live data and nothing free can be watched. */
+function watchButton(s) {
+  if (!s.live || s.freeCount > 0) return '';
+  return isWatched(s.id)
+    ? `<button type="button" class="watch on" data-unwatch="${esc(s.id)}">${esc(t('unwatch'))}</button>`
+    : `<button type="button" class="watch" data-watch="${esc(s.id)}">${esc(t('watch'))}</button>`;
 }
 
 function card(s, i, feedLoaded) {
@@ -308,24 +412,30 @@ function card(s, i, feedLoaded) {
     <div class="head"><span class="addr">${esc(s.address)}</span><span class="dist">${esc(formatDistance(s.distanceKm))}</span></div>
     <div class="city">${detail}</div>
     <div class="chips">${availabilityChips(s, feedLoaded)}${connectorChips(s.points)}</div>
-    <a class="btn go" href="${esc(s.navUrl)}" target="_blank" rel="noopener">${esc(top ? t('navigate') : t('go'))}</a>
+    <div class="actions">
+      <a class="btn go" href="${esc(s.navUrl)}" target="_blank" rel="noopener">${esc(top ? t('navigate') : t('go'))}</a>
+      ${watchButton(s)}
+    </div>
   </div>`;
 }
 
 function render(data) {
-  if (!data.results.length) {
-    const hint = data.live && onlyFree ? t('noneFree') : minKw ? t('tryFastOff') : t('noneNearby');
+  drawResults(data);
+  const list = data.results.slice(0, LIMIT);
+  if (!list.length) {
+    const hint = data.live && !showFull ? t('noneFree') : minKw ? t('tryFastOff') : t('noneNearby');
     $('list').innerHTML = `<div class="card empty"><b>${esc(t('noneFound'))}</b>${esc(hint)}</div>`;
     return;
   }
-  const label = onlyFree && data.live ? t('nearestFree') : t('nearestChargers');
-  $('list').innerHTML = `<div class="label">${esc(label)}</div>` + data.results.map((s, i) => card(s, i, data.live)).join('');
+  const label = !showFull && data.live ? t('nearestFree') : t('nearestChargers');
+  $('list').innerHTML = `<div class="label">${esc(label)}</div>` + list.map((s, i) => card(s, i, data.live)).join('');
 }
 
 function statusLine(lat, lng, live, results) {
   const bits = [`📍 ${whereText(lat, lng)}`];
   if (minKw) bits.push(t('fastOnlyStatus'));
-  if (onlyFree && live) bits.push(t('freeOnlyStatus'));
+  if (plug !== 'any') bits.push(t(plug === 'type2' ? 'plugType2' : plug === 'ccs' ? 'plugCcs' : 'plugChademo'));
+  if (!showFull && live) bits.push(t('freeOnlyStatus'));
   if (live) {
     const when = relativeWhen(newestStatus(results || []));
     bits.push(when ? `${t('liveAttribution')} · ${t('newestStatus', { when })}` : t('liveAttribution'));
@@ -333,12 +443,84 @@ function statusLine(lat, lng, live, results) {
   return bits.join(' · ');
 }
 
+// ---- map (Leaflet + OpenStreetMap tiles) -----------------------------------------------------
+
+let map = null, overviewLayer = null, resultLayer = null, userMarker = null, mapShownCount = 0;
+
+function initMap() {
+  if (map || typeof L === 'undefined') return;
+  map = L.map('map', { preferCanvas: true, zoomControl: true }).setView(MUNICH, 12);
+  L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
+    maxZoom: 19,
+    attribution: '&copy; <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap</a>',
+  }).addTo(map);
+  overviewLayer = L.layerGroup().addTo(map);
+  resultLayer = L.layerGroup().addTo(map);
+}
+
+function paintMapHint() {
+  if (!map) { $('mapHint').textContent = ''; return; }
+  const bits = [t('mapHint')];
+  if (lastData) bits.push(t('showingOnMap', { n: num(mapShownCount) }));
+  $('mapHint').textContent = bits.join(' · ');
+}
+
+function popupHtml(s, feedLoaded) {
+  const detail = `${esc(s.city)} · ${esc(t('upToKw', { kw: formatKw(s.maxKw) }))}`;
+  const dist = s.distanceKm != null ? ` · ${esc(formatDistance(s.distanceKm))}` : '';
+  return `<div class="addr">${esc(s.address)}</div>
+    <div class="city">${detail}${dist}</div>
+    <div class="chips">${availabilityChips(s, feedLoaded)}${connectorChips(s.points)}</div>
+    <a class="btn go" href="${esc(s.navUrl || navUrl(s.lat, s.lng, navApp))}" target="_blank" rel="noopener">${esc(t('navigate'))}</a>
+    ${watchButton(s)}`;
+}
+
+/** Before any search: every station as a small grey dot, filtered by plug and power. */
+async function drawOverview() {
+  initMap();
+  if (!map) return;
+  let stations;
+  try { stations = await getStations(); } catch { return; }
+  if (lastData) return;
+  overviewLayer.clearLayers();
+  const shown = rank(stations, { lat: MUNICH[0], lng: MUNICH[1] }, { limit: Infinity, minKw, plug, navApp, onlyAvailable: false });
+  for (const s of shown) {
+    L.circleMarker([s.lat, s.lng], { radius: 5, color: '#0b0e13', weight: 1, fillColor: COLORS.unknown, fillOpacity: 0.9 })
+      .bindPopup(() => popupHtml(s, false)).addTo(overviewLayer);
+  }
+  paintMapHint();
+}
+
+function drawResults(data) {
+  initMap();
+  if (!map) return;
+  overviewLayer.clearLayers();
+  resultLayer.clearLayers();
+  const { lat, lng } = data.origin;
+  if (userMarker) userMarker.remove();
+  userMarker = L.circleMarker([lat, lng], { radius: 10, color: '#fff', weight: 3, fillColor: COLORS.user, fillOpacity: 1 })
+    .bindTooltip(t('youAreHere')).addTo(map);
+  const bounds = L.latLngBounds([[lat, lng]]);
+  data.results.forEach((s, i) => {
+    const color = !data.live || !s.live ? COLORS.unknown : s.freeCount > 0 ? COLORS.free : COLORS.full;
+    const top = i < LIMIT;
+    L.circleMarker([s.lat, s.lng], { radius: top ? 11 : 8, color: top ? '#fff' : '#0b0e13', weight: top ? 3 : 1.5, fillColor: color, fillOpacity: 0.95 })
+      .bindPopup(() => popupHtml(s, data.live)).addTo(resultLayer);
+    if (top) bounds.extend([s.lat, s.lng]);
+  });
+  mapShownCount = data.results.length;
+  map.fitBounds(bounds.pad(0.25), { maxZoom: 16 });
+  paintMapHint();
+}
+
+// ---- search ----------------------------------------------------------------------------------
+
 async function run(lat, lng) {
   const id = ++runId;
   last = { lat, lng };
   showNotice();
   const where = whereText(lat, lng);
-  setStatus({ key: onlyFree ? 'checkingFree' : 'searchingNear', vars: { where } });
+  setStatus({ key: showFull ? 'searchingNear' : 'checkingFree', vars: { where } });
   let stations;
   try { stations = await getStations(); }
   catch (e) {
@@ -349,33 +531,169 @@ async function run(lat, lng) {
   }
   if (id !== runId) return;
   const origin = { lat, lng };
-  const rankOpts = { limit: LIMIT, minKw, onlyAvailable: false };
-  if (!onlyFree) {
-    const data = { live: false, results: rank(stations, origin, rankOpts) };
+  const rankOpts = { limit: MAP_LIMIT, minKw, plug, navApp, onlyAvailable: false };
+  const show = (live, results) => {
+    const data = { origin, live, results };
     lastData = data;
-    setStatus({ mode: 'line', lat, lng, live: false, results: data.results });
+    setStatus({ mode: 'line', lat, lng, live, results: results.slice(0, LIMIT) });
     render(data);
-  }
+  };
+  if (showFull) show(false, rank(stations, origin, rankOpts));
   let liveLocations = null;
   try {
-    const radiusM = searchRadiusM(stations, origin, { minKw, want: 60 });
+    const radiusM = searchRadiusM(stations, origin, { minKw, want: 80 });
     liveLocations = await loadLive(lat, lng, radiusM);
   } catch { liveLocations = null; }
   if (id !== runId) return;
   if (!liveLocations) {
-    // API down: keep the static list and don't pretend we know what is free.
-    if (onlyFree) showNotice('warn', 'liveDown');
-    const data = { live: false, results: rank(stations, origin, rankOpts) };
-    lastData = data;
-    setStatus({ mode: 'line', lat, lng, live: false, results: data.results });
-    render(data);
+    // API down: keep the static list and don't pretend we know what is free or full.
+    showNotice('warn', 'liveDown');
+    show(false, rank(stations, origin, rankOpts));
     return;
   }
-  const data = { live: true, results: rank(stations, origin, { ...rankOpts, liveLocations, onlyAvailable: onlyFree }) };
-  lastData = data;
-  setStatus({ mode: 'line', lat, lng, live: true, results: data.results });
-  render(data);
+  // Full stations (live data, nothing free) are hidden unless the driver asks for them.
+  show(true, rank(stations, origin, { ...rankOpts, liveLocations, hideFull: !showFull }));
 }
+const rerun = () => { if (last) run(last.lat, last.lng); else { lastData = null; drawOverview(); } };
+
+// ---- watches: alert when a full station has a free point -------------------------------------
+
+function saveWatches() { store.set(STORE.watches, JSON.stringify(watches)); }
+function loadWatches() {
+  try { watches = pruneWatches(JSON.parse(store.get(STORE.watches) || '[]')); } catch { watches = []; }
+  saveWatches();
+}
+
+function toast(html, { alert = false, timeout = 6000 } = {}) {
+  const el = document.createElement('div');
+  el.className = `toast${alert ? ' alert' : ''}`;
+  el.innerHTML = `${html}<button type="button" data-dismiss>${esc(t('dismiss'))}</button>`;
+  $('toasts').appendChild(el);
+  if (timeout) setTimeout(() => el.remove(), timeout);
+  return el;
+}
+
+function beep() {
+  try {
+    const Ctx = window.AudioContext || window.webkitAudioContext;
+    if (!Ctx) return;
+    const ctx = new Ctx();
+    [0, 0.25, 0.5].forEach((at) => {
+      const o = ctx.createOscillator(), g = ctx.createGain();
+      o.frequency.value = 880; o.connect(g); g.connect(ctx.destination);
+      g.gain.setValueAtTime(0.2, ctx.currentTime + at);
+      g.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + at + 0.2);
+      o.start(ctx.currentTime + at); o.stop(ctx.currentTime + at + 0.2);
+    });
+    setTimeout(() => ctx.close(), 1200);
+  } catch {}
+}
+
+function fireAlert(w, summary) {
+  const title = t('watchFreeTitle', { address: w.address });
+  const body = t('watchFreeBody', { n: num(summary.free), address: w.address });
+  const url = navUrl(w.lat, w.lng, navApp);
+  toast(`<span>⚡ ${esc(body)}</span><a class="btn go" href="${esc(url)}" target="_blank" rel="noopener">${esc(t('navigate'))}</a>`,
+    { alert: true, timeout: 0 });
+  beep();
+  try { navigator.vibrate && navigator.vibrate([300, 150, 300]); } catch {}
+  try {
+    if ('Notification' in window && Notification.permission === 'granted') {
+      const n = new Notification(title, { body, tag: `swm-watch-${w.id}`, requireInteraction: true });
+      n.onclick = () => { window.focus(); n.close(); };
+    }
+  } catch {}
+}
+
+async function pollWatches() {
+  if (watchBusy) return;
+  watches = pruneWatches(watches);
+  saveWatches();
+  if (!watches.length) { stopWatchTimer(); renderWatches(); return; }
+  watchBusy = true;
+  let anyFired = false;
+  try {
+    for (const w of [...watches]) {
+      let locations = null;
+      try { locations = await fetchOcpdbLocations({ lat: w.lat, lng: w.lng, radiusM: WATCH_RADIUS_M }); } catch {}
+      if (!locations) { watchState.set(String(w.id), { ...(watchState.get(String(w.id)) || {}), failed: true, checkedAt: Date.now() }); continue; }
+      const { fire, summary } = checkWatch(w, locations);
+      watchState.set(String(w.id), { summary, checkedAt: Date.now(), failed: !summary });
+      if (fire) {
+        watches = watches.filter((x) => String(x.id) !== String(w.id));
+        saveWatches();
+        anyFired = true;
+        fireAlert(w, summary);
+      }
+    }
+  } finally {
+    watchBusy = false;
+  }
+  renderWatches();
+  if (anyFired) rerun();
+}
+
+function startWatchTimer() {
+  if (!watchTimer && watches.length) watchTimer = setInterval(pollWatches, WATCH_POLL_MS);
+}
+function stopWatchTimer() { if (watchTimer) { clearInterval(watchTimer); watchTimer = null; } }
+
+function renderWatches() {
+  if (!watches.length) { $('watches').innerHTML = ''; return; }
+  const rows = watches.map((w) => {
+    const st = watchState.get(String(w.id));
+    let chips;
+    if (!st) chips = `<span class="chip age">${esc(t('watchChecking'))}</span>`;
+    else if (st.failed || !st.summary) chips = `<span class="chip unknown">${esc(t('watchCheckFailed'))}</span>`;
+    else chips = `${summaryChips(st.summary, st.summary.updated)}<span class="chip age">${esc(t('watchLastChecked', { when: relativeWhen(st.checkedAt) }))}</span>`;
+    return `<div class="card">
+      <div class="head"><span class="addr">🔔 ${esc(w.address)}</span></div>
+      <div class="city">${esc(w.city || '')}</div>
+      <div class="chips">${chips}</div>
+      <div class="actions"><button type="button" class="watch on" data-unwatch="${esc(w.id)}">${esc(t('unwatch'))}</button></div>
+    </div>`;
+  }).join('');
+  $('watches').innerHTML = `<div class="label">${esc(t('watching'))}</div><p class="hint">${esc(t('watchingHint'))}</p>${rows}`;
+}
+
+async function addWatch(id) {
+  await getStations();
+  const s = stationById.get(String(id));
+  if (!s || isWatched(id)) return;
+  if (pruneWatches(watches).length >= MAX_WATCHES) { toast(`<span>${esc(t('watchLimit', { n: num(MAX_WATCHES) }))}</span>`); return; }
+  // Ask for notification permission from the click itself; browsers ignore it otherwise.
+  let canNotify = false;
+  try {
+    if ('Notification' in window) {
+      if (Notification.permission === 'default') await Notification.requestPermission();
+      canNotify = Notification.permission === 'granted';
+    }
+  } catch {}
+  watches = pruneWatches([...watches, { id: s.id, lat: s.lat, lng: s.lng, operator: s.operator, address: s.address, city: s.city, since: Date.now() }]);
+  saveWatches();
+  const msg = t('watchAdded', { address: s.address }) + (canNotify ? '' : ` ${t('watchNoNotify')}`);
+  toast(`<span>🔔 ${esc(msg)}</span>`);
+  renderWatches();
+  refreshWatchButtons();
+  startWatchTimer();
+  pollWatches();
+}
+
+function removeWatch(id) {
+  watches = watches.filter((w) => String(w.id) !== String(id));
+  watchState.delete(String(id));
+  saveWatches();
+  if (!watches.length) stopWatchTimer();
+  renderWatches();
+  refreshWatchButtons();
+}
+
+function refreshWatchButtons() {
+  if (lastData) render(lastData);
+  if (map) map.closePopup();
+}
+
+// ---- events ----------------------------------------------------------------------------------
 
 function openManual(open = true) {
   $('manual').classList.toggle('open', open);
@@ -407,12 +725,25 @@ $('toggleManual').onclick = () => openManual(!$('manual').classList.contains('op
 $('fast').onclick = () => {
   minKw = minKw ? 0 : 50;
   $('fast').setAttribute('aria-pressed', String(!!minKw));
-  if (last) run(last.lat, last.lng);
+  rerun();
 };
-$('freeOnly').onclick = () => {
-  onlyFree = !onlyFree;
-  $('freeOnly').setAttribute('aria-pressed', String(onlyFree));
-  if (last) run(last.lat, last.lng);
+$('showFull').onclick = () => {
+  showFull = !showFull;
+  $('showFull').setAttribute('aria-pressed', String(showFull));
+  rerun();
+};
+document.querySelectorAll('[data-plug]').forEach((b) => {
+  b.onclick = () => {
+    plug = PLUG_KINDS.includes(b.dataset.plug) ? b.dataset.plug : 'any';
+    store.set(STORE.plug, plug);
+    paintPrefs();
+    rerun();
+  };
+});
+$('navApp').onchange = () => {
+  navApp = NAV_APPS.includes($('navApp').value) ? $('navApp').value : 'google';
+  store.set(STORE.nav, navApp);
+  rerun();
 };
 $('manual').onsubmit = async (ev) => {
   ev.preventDefault();
@@ -430,8 +761,30 @@ $('manual').onsubmit = async (ev) => {
 $('lang-en').onclick = () => chooseLang('en');
 $('lang-tr').onclick = () => chooseLang('tr');
 
-lang = initialLang(readStoredLang(), navigator.language);
+// Buttons inside cards, map popups and toasts are created on the fly.
+document.addEventListener('click', (ev) => {
+  const el = ev.target.closest('[data-watch],[data-unwatch],[data-dismiss]');
+  if (!el) return;
+  if (el.hasAttribute('data-dismiss')) return el.closest('.toast')?.remove();
+  if (el.hasAttribute('data-watch')) return addWatch(el.dataset.watch);
+  removeWatch(el.dataset.unwatch);
+});
+document.addEventListener('visibilitychange', () => { if (!document.hidden && watches.length) pollWatches(); });
+window.addEventListener('storage', (ev) => {
+  if (ev.key !== STORE.watches) return;
+  loadWatches(); renderWatches();
+  if (watches.length) startWatchTimer(); else stopWatchTimer();
+});
+
+// ---- start -----------------------------------------------------------------------------------
+
+lang = initialLang(store.get(LANG_STORAGE_KEY), navigator.language);
+plug = PLUG_KINDS.includes(store.get(STORE.plug)) ? store.get(STORE.plug) : 'any';
+navApp = NAV_APPS.includes(store.get(STORE.nav)) ? store.get(STORE.nav) : 'google';
+loadWatches();
+initMap();
 applyChrome();
+if (watches.length) { startWatchTimer(); pollWatches(); }
 
 const qs = new URLSearchParams(location.search); // ?lat=..&lng=.. for testing and deep links
 if (qs.get('lat')) run(+qs.get('lat'), +qs.get('lng'));

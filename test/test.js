@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs';
 import {
   rank, haversineKm, plugLabels, normEvse, normStatus, statusBucket, parseOcpdb, matchLiveLocation,
   sameOperator, fetchOcpdbLocations, ocpdbLocationsUrl, searchRadiusM,
+  plugKinds, pointsWithPlug, navUrl, NAV_APPS, pruneWatches, checkWatch, WATCH_TTL_MS, MAX_WATCHES,
 } from '../public/core.js';
 import { parseDynamic, getLiveStatus, liveSource, ocpdbHeaders } from '../lib/live.js';
 import { nearest } from '../server.js';
@@ -30,7 +31,7 @@ test('en and tr dictionaries have the same keys and placeholders', () => {
     assert.deepEqual(placeholders(STRINGS.tr[key]), placeholders(STRINGS.en[key]), key);
   }
   assert.equal(STRINGS.tr.freeNow, 'Şimdi boş');
-  assert.equal(STRINGS.tr.onlyFree, '🟢 Yalnızca boş olanlar');
+  assert.equal(STRINGS.tr.showFull, '🟠 Dolu istasyonları da göster');
   assert.equal(translate('tr', 'countFree', { n: '2' }), '2 boş');
   assert.equal(translate('tr', 'countOccupied', { n: '1' }), '1 dolu');
   assert.equal(translate('tr', 'countUnavailable', { n: '1' }), '1 kullanılamaz');
@@ -157,6 +158,77 @@ test('live ranking counts free / occupied / unavailable and can prefer a free st
   const pac = listed.find((s) => s.address === 'Pacellistr. 1a');
   assert.equal(pac.live, false);
   assert.equal(pac.freeCount, null);
+});
+
+test('hideFull drops only stations confirmed full and keeps unknown ones', () => {
+  const opts = { limit: Infinity, liveLocations: ocpdbLocations, onlyAvailable: false };
+  const all = rank(stations, MARIENPLATZ, opts);
+  const shown = rank(stations, MARIENPLATZ, { ...opts, hideFull: true });
+  assert.ok(all.some((s) => s.address === 'Tal 36' && s.live && s.freeCount === 0));
+  assert.ok(!shown.some((s) => s.live && s.freeCount === 0));
+  assert.ok(shown.some((s) => s.address === 'Leopoldstr. gg. 81' && s.freeCount === 1));
+  assert.ok(shown.some((s) => !s.live), 'stations without live data stay visible');
+  assert.equal(shown.length, all.filter((s) => !(s.live && s.freeCount === 0)).length);
+});
+
+test('plug filter works for any car: type2, ccs, chademo', () => {
+  assert.deepEqual(plugKinds('AC Typ 2 Steckdose'), ['type2']);
+  assert.deepEqual(plugKinds('AC Typ 2 Fahrzeugkupplung'), ['type2']);
+  assert.deepEqual(plugKinds('DC Fahrzeugkupplung Typ Combo 2 (CCS); DC CHAdeMO'), ['ccs', 'chademo']);
+  const mixed = [{ plug: 'AC Typ 2 Steckdose', kw: 22 }, { plug: 'DC Fahrzeugkupplung Typ Combo 2 (CCS)', kw: 150 }];
+  assert.equal(pointsWithPlug(mixed, 'any').length, 2);
+  assert.deepEqual(pointsWithPlug(mixed, 'ccs').map((p) => p.kw), [150]);
+  for (const plug of ['type2', 'ccs', 'chademo']) {
+    const res = rank(stations, MARIENPLATZ, { limit: 5, plug, onlyAvailable: false });
+    assert.equal(res.length, 5, plug);
+    assert.ok(res.every((s) => s.points.some((p) => plugKinds(p.plug).includes(plug))), plug);
+  }
+  // minKw applies to the chosen connector: a fast CCS site passes with ccs, a 22 kW-only site never does.
+  const fastType2 = rank(stations, MARIENPLATZ, { limit: 20, plug: 'type2', minKw: 50, onlyAvailable: false });
+  assert.equal(fastType2.length, 0);
+  const fastCcs = rank(stations, MARIENPLATZ, { limit: 3, plug: 'ccs', minKw: 50, onlyAvailable: false });
+  assert.equal(fastCcs.length, 3);
+});
+
+test('navigation links for several apps', () => {
+  assert.deepEqual(NAV_APPS, ['google', 'apple', 'waze', 'osm', 'geo']);
+  assert.match(navUrl(48.1, 11.5), /^https:\/\/www\.google\.com\/maps\/dir\/\?api=1&destination=48\.1,11\.5/);
+  assert.match(navUrl(48.1, 11.5, 'apple'), /^https:\/\/maps\.apple\.com\/\?daddr=48\.1,11\.5/);
+  assert.match(navUrl(48.1, 11.5, 'waze'), /^https:\/\/waze\.com\/ul\?ll=48\.1,11\.5&navigate=yes/);
+  assert.match(navUrl(48.1, 11.5, 'osm'), /openstreetmap\.org\/directions.*48\.1%2C11\.5/);
+  assert.equal(navUrl(48.1, 11.5, 'geo'), 'geo:48.1,11.5?q=48.1,11.5');
+  const [s] = rank(stations, MARIENPLATZ, { limit: 1, navApp: 'waze', onlyAvailable: false });
+  assert.match(s.navUrl, /^https:\/\/waze\.com/);
+});
+
+test('watches fire when a watched full station gets a free point', () => {
+  const tal = stations.find((s) => s.address === 'Tal 36');
+  const watch = { id: tal.id, lat: tal.lat, lng: tal.lng, operator: tal.operator, address: tal.address, since: Date.now() };
+  const busy = checkWatch(watch, ocpdbLocations);
+  assert.equal(busy.fire, false);
+  assert.equal(busy.summary.occupied, 2);
+  const freed = ocpdbLocations.map((l) => (l.address === 'Tal 36' && l.points.length > 1
+    ? { ...l, points: l.points.map((p, i) => (i === 0 ? { ...p, status: 'AVAILABLE' } : p)) } : l));
+  const now = checkWatch(watch, freed);
+  assert.equal(now.fire, true);
+  assert.equal(now.summary.free, 1);
+  assert.deepEqual(checkWatch(watch, []), { fire: false, summary: null });
+});
+
+test('watches expire, de-duplicate and are capped', () => {
+  const now = 1_000_000_000;
+  const list = [
+    { id: 'a', since: now - 1000 },
+    { id: 'a', since: now - 2000 },
+    { id: 'old', since: now - WATCH_TTL_MS - 1 },
+    ...Array.from({ length: 8 }, (_, i) => ({ id: `n${i}`, since: now - 10_000 - i })),
+  ];
+  const kept = pruneWatches(list, now);
+  assert.equal(kept.length, MAX_WATCHES);
+  assert.equal(kept[0].id, 'a');
+  assert.equal(kept[0].since, now - 1000);
+  assert.ok(!kept.some((w) => w.id === 'old'));
+  assert.deepEqual(pruneWatches(null), []);
 });
 
 test('search radius covers the requested neighbour and the OCPDB url is a located query', () => {

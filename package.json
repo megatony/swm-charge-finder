@@ -1,7 +1,7 @@
 {
   "name": "swm-charge-finder",
   "version": "1.0.0",
-  "description": "Find the nearest SWM (Stadtwerke München) EV charger and navigate there with one tap. Built for the Tesla browser.",
+  "description": "Find a free SWM (Stadtwerke München) EV charger for any electric car on an OpenStreetMap map, get alerted when a busy one frees up, and navigate there with one tap.",
   "type": "module",
   "license": "MIT",
   "author": "Bahadır Akın Akgül",
