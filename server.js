@@ -2,14 +2,14 @@
 import http from 'node:http';
 import { readFileSync, existsSync } from 'node:fs';
 import { extname, join, normalize } from 'node:path';
-import { rank, searchRadiusM } from './public/core.js';
+import { rank, searchRadiusM, PLUG_KINDS } from './public/core.js';
 import { getLiveStatus } from './lib/live.js';
 
 const ROOT = new URL('.', import.meta.url).pathname;
 const stations = JSON.parse(readFileSync(join(ROOT, 'public/stations.json'), 'utf8')).stations;
 const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.json': 'application/json', '.css': 'text/css', '.png': 'image/png', '.webmanifest': 'application/manifest+json' };
 
-export async function nearest(lat, lng, limit = 3, minKw = 0) {
+export async function nearest(lat, lng, limit = 3, minKw = 0, plug = null) {
   let statusMap = null, liveLocations = null, liveError = null, liveSource = null;
   try {
     // Cover enough nearby sites that a busy closest charger can lose to a free one a bit further out.
@@ -22,7 +22,7 @@ export async function nearest(lat, lng, limit = 3, minKw = 0) {
     }
   } catch (e) { liveError = e.message; }
   const hasLive = !!(statusMap || liveLocations);
-  const results = rank(stations, { lat, lng }, { limit, statusMap, liveLocations, minKw, onlyAvailable: hasLive });
+  const results = rank(stations, { lat, lng }, { limit, statusMap, liveLocations, minKw, plug, onlyAvailable: hasLive });
   return {
     origin: { lat, lng }, live: hasLive, liveSource: hasLive ? liveSource : null, liveError,
     distance: 'haversine (straight line), not driving distance', results,
@@ -55,7 +55,8 @@ const server = http.createServer(async (req, res) => {
   if (u.pathname === '/api/nearest') {
     const lat = +u.searchParams.get('lat'), lng = +u.searchParams.get('lng');
     if (!isFinite(lat) || !isFinite(lng) || !u.searchParams.get('lat')) { res.writeHead(400); return res.end('{"error":"lat,lng required"}'); }
-    const body = await nearest(lat, lng, Math.min(+u.searchParams.get('limit') || 3, 10), +u.searchParams.get('minKw') || 0);
+    const plug = PLUG_KINDS.includes(u.searchParams.get('plug')) ? u.searchParams.get('plug') : null;
+    const body = await nearest(lat, lng, Math.min(+u.searchParams.get('limit') || 3, 10), +u.searchParams.get('minKw') || 0, plug);
     res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' }); return res.end(JSON.stringify(body));
   }
   let p = normalize(decodeURIComponent(u.pathname)).replace(/^(\.\.[/\\])+/, '');
